@@ -1,0 +1,181 @@
+
+(*STS protocol*)
+
+type pubKey.
+type privKey.
+type secretKey.
+type identifier.
+type macValue.
+
+const zero: bitstring.
+const one: bitstring.
+
+(* каналы связи *)
+free c: channel.
+
+(* вспомогательные функции *)
+fun pk2bits(pubKey): bitstring [typeConverter].
+fun id2bits(identifier): bitstring [typeConverter].
+fun concat2(bitstring, bitstring): bitstring [data].
+
+(* криптографические примитивы *)
+fun getPubKey(privKey): pubKey.
+fun getCommonKey(privKey, pubKey): pubKey.
+equation forall u_a:privKey, u_b:privKey;
+getCommonKey(u_a, getPubKey(u_b)) = getCommonKey(u_b, getPubKey(u_a)).
+
+fun KDF(pubKey, bitstring): secretKey.
+
+fun sign(bitstring, privKey): bitstring.
+reduc forall m:bitstring, d:privKey;
+verify(sign(m, d), m, getPubKey(d)) = m.
+
+fun mac(bitstring, secretKey): macValue.
+
+(* События *)
+event PartyStarted(identifier).
+event PartyKnowsLTkey(privKey).
+event PartyFinishes(identifier, identifier, privKey, secretKey, secretKey).
+event PartySendsData(identifier, pubKey, bitstring, bitstring, macValue).
+event PartyAcceptsData(identifier, pubKey, bitstring, bitstring, macValue).
+event PartyKnowsSessionKey0(identifier, secretKey).
+event PartyKnowsSessionKey1(identifier, secretKey).
+event AttributedVolatileData(bitstring, privKey).
+
+(* Достижимость *)
+query id_self:identifier, id_peer:identifier, u_self:privKey, k0:secretKey, k1:secretKey; 
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)).
+
+
+(* Свойство 1: конфиденциальность *)
+query sk:privKey; event(PartyKnowsLTkey(sk)) && attacker(sk) phase 0 ==> false.
+
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey; 
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) && attacker(k0) ==> false.
+
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey; 
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) && attacker(k1) ==> false.
+
+
+(*Свойство 2: аутентификация стороны*)
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey;
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) ==> 
+	event(PartyStarted(id_peer)).
+
+
+(*Свойство 3: атрибуция данных*)
+query id: identifier, pk: pubKey, cert: bitstring, sig: bitstring, T: macValue;
+event(PartyAcceptsData(id, pk, cert, sig, T)) ==> 
+	event(PartySendsData(id, pk, cert, sig, T)).
+
+
+(* Свойство 4: Защита от повтора (волатильность принятых данных) *)
+query sig1:bitstring, u_seed1, u_seed2:privKey;
+event(AttributedVolatileData(sig1, u_seed1)) && 
+event(AttributedVolatileData(sig1, u_seed2)) ==> 
+	u_seed1 = u_seed2.
+	
+query id: identifier, pk: pubKey, cert: bitstring, sig: bitstring, T: macValue;
+inj-event(PartyAcceptsData(id, pk, cert, sig, T)) ==> 
+inj-event(PartySendsData(id, pk, cert, sig, T)).
+
+(* Свойство 5: Подтверждение ключа *)
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey;
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) ==> 
+	event(PartyKnowsSessionKey0(id_peer, k0)) && event(PartyKnowsSessionKey1(id_peer, k1)).
+
+(* Свойство 6: обновление ключей *)
+query id_self, id_peer1, id_peer2:identifier, u_self1, u_self2:privKey, k0, k1, k2:secretKey;
+event(PartyFinishes(id_self, id_peer1, u_self1, k0, k1)) && 
+event(PartyFinishes(id_self, id_peer2, u_self2, k0, k2)) ==> 
+	u_self1 = u_self2.
+
+query id_self, id_peer1, id_peer2:identifier, u_self1, u_self2:privKey, k0, k1, k2:secretKey;
+event(PartyFinishes(id_self, id_peer1, u_self1, k0, k1)) && 
+event(PartyFinishes(id_self, id_peer2, u_self2, k2, k1)) ==> 
+	u_self1 = u_self2.
+
+(* Свойство 7: защита от чтения назад *)
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey; 
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) && attacker(k0) phase 1 ==> false.
+
+query id_self, id_peer:identifier, u_self:privKey, k0, k1:secretKey; 
+event(PartyFinishes(id_self, id_peer, u_self, k0, k1)) && attacker(k1) phase 1 ==> false.
+
+
+
+
+
+(* Процесс стороны *)
+let processParty(id_self: identifier, id_peer: identifier, sk_self: privKey, cert_self: bitstring, pk_t: pubKey) =
+	event PartyStarted(id_self);
+	event PartyKnowsLTkey(sk_self);
+
+	(* генерация пары эфемерных ключей *)
+	new u_self: privKey;
+	let V_self = getPubKey(u_self) in
+
+	(* обмен эфемерными ключами *)
+	out(c, V_self);
+	in(c, V_peer: pubKey);
+
+	(* Вычислить общиее значение и ключи *)
+	let P = getCommonKey(u_self, V_peer) in
+	let K0 = KDF(P, zero) in
+	let K1 = KDF(P, one) in
+	event PartyKnowsSessionKey0(id_self, K0);
+	event PartyKnowsSessionKey1(id_self, K1);
+
+	(* Sign and create MAC *)
+	let pk_self = getPubKey(sk_self) in
+	let sig_self = sign(concat2(pk2bits(V_self), pk2bits(V_peer)), sk_self) in
+	let T_self = mac(concat2(sig_self, cert_self), K0) in
+
+	(* Обмен public key, certificate, signature, и MAC *)
+	event PartySendsData(id_self, pk_self, cert_self, sig_self, T_self);
+	out(c, (pk_self, cert_self, sig_self, T_self));
+	in(c, (pk_peer: pubKey, cert_peer: bitstring, sig_peer: bitstring, T_peer: macValue));
+
+	(* Проверки данных -- от id к эфемерному ключу *)
+	let CertData = concat2(id2bits(id_peer), pk2bits(pk_peer)) in
+	if verify(cert_peer, CertData, pk_t) = CertData then
+	let VolatileData = concat2(pk2bits(V_peer), pk2bits(V_self)) in
+	if verify(sig_peer, VolatileData, pk_peer) = VolatileData then
+	if mac(concat2(sig_peer, cert_peer), K0) = T_peer then
+	event PartyAcceptsData(id_peer, pk_peer, cert_peer, sig_peer, T_peer);
+	event AttributedVolatileData(sig_peer, u_self);
+
+	
+	(* Завершение протокола *)
+	event PartyFinishes(id_self, id_peer, u_self, K0, K1).
+
+(* Main process *)
+process
+	(* Ключевая пара ТДС *)
+	new sk_t: privKey;
+	let pk_t = getPubKey(sk_t) in
+	out(c, pk_t);
+
+	(* Генерация данных A *)
+	new sk_a: privKey;
+	let pk_a = getPubKey(sk_a) in
+	new id_a: identifier;
+	let cert_a = sign(concat2(id2bits(id_a), pk2bits(pk_a)), sk_t) in
+
+	(* Генерация данных B *)
+	new sk_b: privKey;
+	let pk_b = getPubKey(sk_b) in
+	new id_b: identifier;
+	let cert_b = sign(concat2(id2bits(id_b), pk2bits(pk_b)), sk_t) in
+
+	(* Публикация общедоступных данных *)
+	out(c, (id_a, id_b, pk_a, pk_b, pk_t, cert_a, cert_b));
+	(
+	  (* Party A process *)
+	  !processParty(id_a, id_b, sk_a, cert_a, pk_t)
+	  |
+	  (* Party B process - same process but with swapped identifiers *)
+	  !processParty(id_b, id_a, sk_b, cert_b, pk_t)
+	  (* моделирование утечки для защиты от чтения назад*)
+	  | phase 1; out(c, (sk_a, sk_b, sk_t))
+	)
